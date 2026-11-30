@@ -148,7 +148,8 @@ impl WebWindowInner {
         let mut handles = vec![
             self.register_pointer_down(),
             self.register_pointer_up(),
-            self.register_pointer_cancel(),
+            self.register_pointer_cancel("pointercancel"),
+            self.register_pointer_cancel("lostpointercapture"),
             self.register_touch_end(),
             self.register_pointer_move(),
             self.register_pointer_leave(),
@@ -241,6 +242,13 @@ impl WebWindowInner {
             event.prevent_default();
 
             let pointer_type = event.pointer_type();
+            let pointer_id = event.pointer_id();
+            if pointer_type != "touch" {
+                if this.active_pointer.get().is_some() {
+                    return;
+                }
+                this.active_pointer.set(Some(pointer_id));
+            }
             let position = pointer_position_in_element(&event);
             this.gesture_start_visual_viewport_height
                 .set(this.visual_viewport_height());
@@ -249,7 +257,7 @@ impl WebWindowInner {
             // delivering pointermove/pointerup here; otherwise a release
             // outside the canvas is never seen and `pressed_button` stays
             // stuck. The capture is released implicitly on pointerup.
-            this.canvas.set_pointer_capture(event.pointer_id()).ok();
+            this.canvas.set_pointer_capture(pointer_id).ok();
 
             if pointer_type == "touch" {
                 // Android can reopen a manually dismissed keyboard on the
@@ -259,15 +267,17 @@ impl WebWindowInner {
                 if this.keyboard_likely_dismissed() {
                     this.ime_mirror.set_virtual_keyboard_enabled(false);
                 }
-                let Some(touch_id) = this.touch_ids.borrow_mut().start(event.pointer_id()) else {
-                    log::error!("exhausted touch identifiers");
-                    return;
+                let (touch_id, first_touch) = {
+                    let mut touches = this.touch_ids.borrow_mut();
+                    let Some(touch_id) = touches.start(pointer_id) else {
+                        log::error!("exhausted touch identifiers");
+                        return;
+                    };
+                    (touch_id, touches.active.len() == 1)
                 };
                 this.state.borrow_mut().mouse_position = position;
-                if this.touch_tap_candidate.get().is_none() {
-                    this.touch_tap_candidate
-                        .set(Some((event.pointer_id(), position)));
-                }
+                this.touch_tap_candidate
+                    .set(first_touch.then_some((pointer_id, position)));
                 this.dispatch_input(PlatformInput::Touch(TouchEvent {
                     id: touch_id,
                     phase: TouchPhase::Started,
@@ -323,21 +333,18 @@ impl WebWindowInner {
         self.listen("pointerup", move |event: JsValue| {
             let event: web_sys::PointerEvent = event.unchecked_into();
             event.prevent_default();
-            if this.active_pointer.get() != Some(event.pointer_id()) {
-                return;
-            }
-            this.active_pointer.set(None);
-            this.canvas.release_pointer_capture(event.pointer_id()).ok();
+            let pointer_id = event.pointer_id();
 
             let position = pointer_position_in_element(&event);
 
             if event.pointer_type() == "touch" {
-                let Some(touch_id) = this.touch_ids.borrow_mut().end(event.pointer_id()) else {
+                let Some(touch_id) = this.touch_ids.borrow_mut().end(pointer_id) else {
                     return;
                 };
+                this.canvas.release_pointer_capture(pointer_id).ok();
                 this.state.borrow_mut().mouse_position = position;
                 let completes_tap = match this.touch_tap_candidate.get() {
-                    Some((pointer_id, _)) if pointer_id == event.pointer_id() => {
+                    Some((candidate, _)) if candidate == pointer_id => {
                         this.touch_tap_candidate.set(None);
                         true
                     }
@@ -373,6 +380,12 @@ impl WebWindowInner {
                 this.schedule_ime_mirror_sync();
                 return;
             }
+
+            if this.active_pointer.get() != Some(pointer_id) {
+                return;
+            }
+            this.active_pointer.set(None);
+            this.canvas.release_pointer_capture(pointer_id).ok();
 
             let button = dom_mouse_button_to_gpui(event.button());
             let modifiers = modifiers_from_mouse_event(&event, this.is_mac);
@@ -445,9 +458,9 @@ impl WebWindowInner {
     /// The browser or OS took over the pointer (native scrolling, a system
     /// gesture, the pointer being removed): no pointerup will follow, so the
     /// gesture must unwind rather than complete.
-    fn register_pointer_cancel(self: &Rc<Self>) -> EventListenerHandle {
+    fn register_pointer_cancel(self: &Rc<Self>, name: &'static str) -> EventListenerHandle {
         let this = Rc::clone(self);
-        self.listen("pointercancel", move |event: JsValue| {
+        self.listen(name, move |event: JsValue| {
             let event: web_sys::PointerEvent = event.unchecked_into();
             if event.pointer_type() == "touch" {
                 let Some(touch_id) = this.touch_ids.borrow_mut().end(event.pointer_id()) else {
@@ -465,8 +478,24 @@ impl WebWindowInner {
                     predicted_position: None,
                     force: None,
                 }));
-            } else {
-                this.pressed_button.set(None);
+            } else if this.active_pointer.get() == Some(event.pointer_id()) {
+                this.active_pointer.set(None);
+                if let Some(button) = this.pressed_button.take() {
+                    // End the drag outside the window so cancellation cannot click a control.
+                    let modifiers = this.state.borrow().modifiers;
+                    let outside = point(px(-1.0), px(-1.0));
+                    this.dispatch_input(PlatformInput::MouseMove(MouseMoveEvent {
+                        position: outside,
+                        pressed_button: None,
+                        modifiers,
+                    }));
+                    this.dispatch_input(PlatformInput::MouseUp(MouseUpEvent {
+                        button,
+                        position: outside,
+                        modifiers,
+                        click_count: 0,
+                    }));
+                }
             }
         })
     }
@@ -566,14 +595,6 @@ impl WebWindowInner {
         self.listen("pointermove", move |event: JsValue| {
             let event: web_sys::PointerEvent = event.unchecked_into();
             event.prevent_default();
-            if this
-                .active_pointer
-                .get()
-                .is_some_and(|id| id != event.pointer_id())
-            {
-                return;
-            }
-
             let position = pointer_position_in_element(&event);
 
             if event.pointer_type() == "touch" {
@@ -604,6 +625,13 @@ impl WebWindowInner {
                 return;
             }
 
+            if this
+                .active_pointer
+                .get()
+                .is_some_and(|id| id != event.pointer_id())
+            {
+                return;
+            }
             let modifiers = modifiers_from_mouse_event(&event, this.is_mac);
             let current_pressed = this.pressed_button.get();
 
