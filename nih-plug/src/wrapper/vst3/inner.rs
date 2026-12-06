@@ -194,6 +194,11 @@ pub enum Task<P: Plugin> {
     /// Move a pending component reload request from the audio/controller callback to the GUI task
     /// queue. This task is only scheduled for plugins that explicitly opt in.
     DispatchComponentReload,
+    /// Move a committed state refresh to the GUI task queue.
+    #[cfg(not(target_os = "linux"))]
+    DispatchStateValueRefresh,
+    /// Notify the host of a committed state refresh on its UI thread.
+    DeliverStateValueRefresh,
     /// Request the editor to be resized according to its current size. Right now there is no way to
     /// handle "denied resize" requests yet.
     RequestResize,
@@ -534,12 +539,14 @@ impl<P: Vst3Plugin> WrapperInner<P> {
                 Err(task) => task,
             };
 
-            // VST3 requires IComponentHandler::restartComponent() to be called
-            // from the UI thread. On Linux, the worker-backed fallback is not
-            // a UI thread, so keep reload requests pending if the host did not
-            // provide an IRunLoop. A later same-value write can retry.
+            // VST3 requires IComponentHandler::restartComponent() to run on the
+            // UI thread. The Linux fallback is a worker, so retain these
+            // requests until a host UI-thread callback can deliver them.
             #[cfg(target_os = "linux")]
-            if matches!(&task, Task::RequestComponentReload(_)) {
+            if matches!(
+                &task,
+                Task::RequestComponentReload(_) | Task::DeliverStateValueRefresh
+            ) {
                 return false;
             }
 
@@ -568,9 +575,7 @@ impl<P: Vst3Plugin> WrapperInner<P> {
 
     /// Request a deferred component reload for a prepared editor selection.
     pub fn request_component_reload(&self) -> bool {
-        if !P::vst3_restart_component_on_required_parameter_change()
-            || self.component_handler.borrow().is_none()
-        {
+        if !P::vst3_restart_component_on_required_parameter_change() {
             return false;
         }
 
@@ -580,6 +585,8 @@ impl<P: Vst3Plugin> WrapperInner<P> {
         if generation == applied || generation == sent {
             self.restart_generation.fetch_add(1, Ordering::AcqRel);
         }
+        // Retain the generation even without a handler. `set_component_handler`
+        // retries the pending request after the host supplies one.
         self.queue_component_reload_dispatch()
     }
 
@@ -753,6 +760,10 @@ impl<P: Vst3Plugin> WrapperInner<P> {
         // has been consumed and destroyed, so serialization can end here.
         drop(_exchange);
 
+        if self.is_active.load(Ordering::Acquire) && self.params.stages_active_state() {
+            return;
+        }
+
         // After the state has been updated, notify the host about the new parameter values
         let task_posted =
             self.event_loop
@@ -791,6 +802,17 @@ impl<P: Vst3Plugin> WrapperInner<P> {
         // below still hit the debug assert.
         if is_audio_thread && !P::state_restore_allows_audio_thread(state) {
             return false;
+        }
+        if !is_audio_thread
+            && self.is_active.load(Ordering::Acquire)
+            && self.params.stages_active_state()
+        {
+            P::filter_state(state);
+            if !self.params.stage_active_state(state) {
+                return false;
+            }
+            self.request_component_reload();
+            return true;
         }
         let audio_io_layout = self.current_audio_io_layout.load();
         let buffer_config = self.current_buffer_config.load();
@@ -858,9 +880,16 @@ impl<P: Vst3Plugin> WrapperInner<P> {
 impl<P: Vst3Plugin> MainThreadExecutor<Task<P>> for WrapperInner<P> {
     fn execute(&self, task: Task<P>, is_gui_thread: bool) {
         // This function is always called from the main thread
+        // Linux's generic GUI fallback can execute on a worker. A staged
+        // restore may notify the host only from its dedicated UI-thread task.
+        #[cfg(target_os = "linux")]
+        let can_deliver_refresh =
+            matches!(&task, Task::DeliverStateValueRefresh) || !self.params.stages_active_state();
+        #[cfg(not(target_os = "linux"))]
+        let can_deliver_refresh = true;
         match task {
             Task::PluginTask(task) => (self.task_executor.lock())(task),
-            Task::ParameterValuesChanged => {
+            Task::ParameterValuesChanged | Task::DeliverStateValueRefresh => {
                 if self.plug_view.read().is_some() {
                     if let Some(editor) = self.editor.borrow().as_ref() {
                         editor.lock().param_values_changed();
@@ -891,6 +920,10 @@ impl<P: Vst3Plugin> MainThreadExecutor<Task<P>> for WrapperInner<P> {
                 None => nih_debug_assert_failure!("Component handler not yet set"),
             },
             Task::DispatchComponentReload => self.dispatch_component_reload(),
+            #[cfg(not(target_os = "linux"))]
+            Task::DispatchStateValueRefresh => {
+                let _ = self.schedule_gui(Task::DeliverStateValueRefresh);
+            }
             Task::RequestComponentReload(generation) => {
                 let current = self.restart_generation.load(Ordering::Acquire);
                 let applied = self.restart_applied_generation.load(Ordering::Acquire);
@@ -929,7 +962,7 @@ impl<P: Vst3Plugin> MainThreadExecutor<Task<P>> for WrapperInner<P> {
                 None => nih_debug_assert_failure!("Can't resize a closed editor"),
             },
         }
-        if is_gui_thread {
+        if is_gui_thread && can_deliver_refresh {
             if let Some(generation) = self.params.begin_parameter_value_rescan() {
                 // Release the handler borrow before calling a reentrant host.
                 let handler = self

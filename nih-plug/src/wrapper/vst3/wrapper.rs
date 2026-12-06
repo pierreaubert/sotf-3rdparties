@@ -19,13 +19,15 @@ use vst3_sys::vst::{
 use vst3_sys::VST3;
 use widestring::U16CStr;
 
-use super::inner::{ProcessEvent, WrapperInner};
+use super::inner::{ProcessEvent, Task, WrapperInner};
 use super::note_expressions::{self, NoteExpressionController};
 use super::util::{
     u16strlcpy, VstPtr, VST3_MIDI_CCS, VST3_MIDI_NUM_PARAMS, VST3_MIDI_PARAMS_START,
 };
 use super::util::{VST3_MIDI_CHANNELS, VST3_MIDI_PARAMS_END};
 use super::view::WrapperView;
+#[cfg(target_os = "linux")]
+use crate::event_loop::MainThreadExecutor;
 use crate::prelude::{
     AudioIOLayout, AuxiliaryBuffers, BufferConfig, MidiConfig, NoteEvent, ParamFlags, ProcessMode,
     ProcessStatus, SysExMessage, Transport, Vst3Plugin,
@@ -596,6 +598,25 @@ impl<P: Vst3Plugin> IComponent for Wrapper<P> {
                     self.inner
                         .mark_restart_generation_applied(restart_generation);
 
+                    let refresh = self.inner.params.parameter_value_rescan_pending();
+                    drop(plugin);
+                    drop(init_context);
+                    // VST3 calls setActive on the UI thread. Linux hosts may
+                    // omit IRunLoop, so deliver there after releasing the
+                    // plugin lock rather than dispatching to a worker.
+                    #[cfg(target_os = "linux")]
+                    if refresh {
+                        self.inner.execute(Task::DeliverStateValueRefresh, true);
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    if refresh
+                        && !self
+                            .inner
+                            .schedule_background(Task::DispatchStateValueRefresh)
+                    {
+                        let _ = self.inner.schedule_gui(Task::DeliverStateValueRefresh);
+                    }
+
                     kResultOk
                 } else {
                     self.inner.tail.invalidate();
@@ -889,8 +910,23 @@ impl<P: Vst3Plugin> IEditController for Wrapper<P> {
         &self,
         handler: SharedVstPtr<dyn vst3_sys::vst::IComponentHandler>,
     ) -> tresult {
-        *self.inner.component_handler.borrow_mut() = handler.upgrade().map(VstPtr::from);
+        let handler = handler.upgrade().map(VstPtr::from);
+        let has_handler = handler.is_some();
+        *self.inner.component_handler.borrow_mut() = handler;
         self.inner.queue_component_reload_dispatch();
+        #[cfg(target_os = "linux")]
+        if has_handler && self.inner.params.parameter_value_rescan_pending() {
+            self.inner.execute(Task::DeliverStateValueRefresh, true);
+        }
+        #[cfg(not(target_os = "linux"))]
+        if has_handler
+            && self.inner.params.parameter_value_rescan_pending()
+            && !self
+                .inner
+                .schedule_background(Task::DispatchStateValueRefresh)
+        {
+            let _ = self.inner.schedule_gui(Task::DeliverStateValueRefresh);
+        }
 
         kResultOk
     }

@@ -48,7 +48,7 @@ where
 
             true
         } else {
-            self.background_thread.schedule(task)
+            self.background_thread.schedule_gui(task)
         }
     }
 

@@ -3,6 +3,30 @@ use std::mem::MaybeUninit;
 use std::ops::Deref;
 use std::os::raw::c_void;
 
+/// CLAP exposes discrete parameters as integer indices, while NIH stores normalized f32 values.
+pub(super) fn clap_plain_value(normalized: f32, step_count: Option<usize>) -> f64 {
+    match step_count {
+        Some(steps) => (f64::from(normalized) * steps as f64).round(),
+        None => f64::from(normalized),
+    }
+}
+
+pub(super) fn normalize_clap_value(plain: f64, step_count: Option<usize>) -> f32 {
+    match step_count {
+        Some(0) => 0.0,
+        Some(steps) => (plain.trunc() / steps as f64) as f32,
+        None => plain as f32,
+    }
+}
+
+pub(super) fn normalize_clap_modulation(offset: f64, step_count: Option<usize>) -> f32 {
+    match step_count {
+        Some(0) => 0.0,
+        Some(steps) => (offset / steps as f64) as f32,
+        None => offset as f32,
+    }
+}
+
 /// Early exit out of a function with the specified return value when one of the passed pointers is
 /// null.
 macro_rules! check_null_ptr {

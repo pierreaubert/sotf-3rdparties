@@ -535,7 +535,10 @@ impl<P: Vst3Plugin> Drop for RunLoopEventHandler<P> {
         let mut posting_failed = false;
         if let Some(inner) = self.inner.upgrade() {
             while let Some(task) = self.tasks.pop() {
-                if matches!(&task, Task::RequestComponentReload(_)) {
+                if matches!(
+                    &task,
+                    Task::RequestComponentReload(_) | Task::DeliverStateValueRefresh
+                ) {
                     // A dropped editor run loop is not a safe fallback for a
                     // host restart callback. Forward only to the factory's
                     // host-context loop; if that is unavailable, the request

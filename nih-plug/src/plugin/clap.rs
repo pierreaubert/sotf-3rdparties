@@ -23,6 +23,12 @@ pub trait ClapPlugin: Plugin {
     /// Advertise the standardized surround channel-role metadata extension.
     const CLAP_SUPPORTS_SURROUND: bool = false;
 
+    /// Require deactivation before changing a render mode used during initialization.
+    const CLAP_RENDER_MODE_REQUIRES_REACTIVATION: bool = false;
+
+    /// Persist these parameter IDs in presets without exposing them as CLAP controls.
+    const CLAP_STATE_ONLY_PARAMS: &'static [&'static str] = &[];
+
     /// If set, this informs the host about the plugin's capabilities for polyphonic modulation.
     const CLAP_POLY_MODULATION_CONFIG: Option<PolyModulationConfig> = None;
 
@@ -30,6 +36,11 @@ pub trait ClapPlugin: Plugin {
     /// list; plugins whose CLAP layouts are a truthful subset may override it.
     fn clap_audio_io_layouts() -> &'static [crate::audio_setup::AudioIOLayout] {
         Self::AUDIO_IO_LAYOUTS
+    }
+
+    /// Admit an inactive audio-port configuration and report parameter changes.
+    fn clap_select_audio_io_layout(&mut self, _layout_index: usize) -> Option<bool> {
+        Some(false)
     }
 
     /// Optional CLAP port type for a specific selected layout and port.

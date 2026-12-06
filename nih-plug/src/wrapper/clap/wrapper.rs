@@ -84,7 +84,7 @@ use std::time::Duration;
 
 use super::context::{WrapperGuiContext, WrapperInitContext, WrapperProcessContext};
 use super::descriptor::PluginDescriptor;
-use super::util::ClapPtr;
+use super::util::{clap_plain_value, normalize_clap_modulation, normalize_clap_value, ClapPtr};
 use crate::event_loop::{BackgroundThread, EventLoop, MainThreadExecutor, TASK_QUEUE_CAPACITY};
 use crate::midi::MidiResult;
 use crate::prelude::{
@@ -346,9 +346,8 @@ pub struct Wrapper<P: ClapPlugin> {
     /// by slashes, and they're only used to allow the DAW to display parameters in a tree
     /// structure.
     param_group_by_hash: HashMap<u32, String>,
-    /// Mappings from string parameter identifiers to parameter hashes. Useful for debug logging
-    /// and when storing and restoring plugin state.
-    param_id_to_hash: HashMap<String, u32>,
+    /// Preset keys include both host controls and private instance state.
+    state_params: HashMap<String, ParamPtr>,
     /// The inverse mapping from [`param_by_hash`][Self::param_by_hash]. This is needed to be able
     /// to have an ergonomic parameter setting API that uses references to the parameters instead of
     /// having to add a setter function to the parameter (or even worse, have it be completely
@@ -421,6 +420,8 @@ pub enum Task<P: Plugin> {
     LatencyChanged,
     /// Move a restart request to the main-thread task queue from the background thread.
     DispatchRestart,
+    /// Move a committed state refresh to the main-thread task queue.
+    DispatchStateValueRefresh,
     /// Ask the host to restart the active plugin.
     RequestRestart,
     /// Inform the host that the voice info has changed.
@@ -515,6 +516,9 @@ impl<P: ClapPlugin> MainThreadExecutor<Task<P>> for Wrapper<P> {
                 if !task_posted {
                     self.restart_request_queued.store(false, Ordering::Release);
                 }
+            }
+            Task::DispatchStateValueRefresh => {
+                let _ = self.schedule_gui(Task::ParameterValuesChanged);
             }
             Task::RequestRestart => {
                 let should_request = self.is_active.load(Ordering::Acquire)
@@ -688,7 +692,7 @@ impl<P: ClapPlugin> Wrapper<P> {
         // we'll calculate from the string ID specified by the plugin. These parameters should also
         // remain in the same order as the one returned by the plugin.
         let params = plugin.params();
-        let param_id_hashes_ptrs_groups: Vec<_> = params
+        let mut param_id_hashes_ptrs_groups: Vec<_> = params
             .param_map()
             .into_iter()
             .map(|(id, ptr, group)| {
@@ -696,6 +700,17 @@ impl<P: ClapPlugin> Wrapper<P> {
                 (id, hash, ptr, group)
             })
             .collect();
+        let state_params: HashMap<_, _> = param_id_hashes_ptrs_groups
+            .iter()
+            .map(|(id, _, ptr, _)| (id.clone(), *ptr))
+            .collect();
+        nih_debug_assert_eq!(
+            param_id_hashes_ptrs_groups.len(),
+            state_params.len(),
+            "Duplicate parameter IDs"
+        );
+        param_id_hashes_ptrs_groups
+            .retain(|(id, _, _, _)| !P::CLAP_STATE_ONLY_PARAMS.contains(&id.as_str()));
         let param_hashes = param_id_hashes_ptrs_groups
             .iter()
             .map(|(_, hash, _, _)| *hash)
@@ -712,10 +727,6 @@ impl<P: ClapPlugin> Wrapper<P> {
             .iter()
             .map(|(_, hash, _, group)| (*hash, group.clone()))
             .collect();
-        let param_id_to_hash = param_id_hashes_ptrs_groups
-            .iter()
-            .map(|(id, hash, _, _)| (id.clone(), *hash))
-            .collect();
         let param_ptr_to_hash = param_id_hashes_ptrs_groups
             .iter()
             .map(|(_, hash, ptr, _)| (*ptr, *hash))
@@ -728,18 +739,6 @@ impl<P: ClapPlugin> Wrapper<P> {
             .collect();
 
         if cfg!(debug_assertions) {
-            let param_map = params.param_map();
-            let param_ids: HashSet<_> = param_id_hashes_ptrs_groups
-                .iter()
-                .map(|(id, _, _, _)| id.clone())
-                .collect();
-            nih_debug_assert_eq!(
-                param_map.len(),
-                param_ids.len(),
-                "The plugin has duplicate parameter IDs, weird things may happen. Consider using \
-                 6 character parameter IDs to avoid collisions."
-            );
-
             let poly_mod_ids: HashSet<u32> = poly_mod_ids_by_hash.values().copied().collect();
             nih_debug_assert_eq!(
                 poly_mod_ids_by_hash.len(),
@@ -897,7 +896,7 @@ impl<P: ClapPlugin> Wrapper<P> {
             param_by_hash,
             param_id_by_hash,
             param_group_by_hash,
-            param_id_to_hash,
+            state_params,
             param_ptr_to_hash,
             poly_mod_ids_by_hash,
             output_parameter_events: ArrayQueue::new(OUTPUT_EVENT_QUEUE_CAPACITY),
@@ -1091,8 +1090,9 @@ impl<P: ClapPlugin> Wrapper<P> {
             Some(param_ptr) => {
                 match update_type {
                     ClapParamUpdate::PlainValueSet(clap_plain_value) => {
-                        let normalized_value = clap_plain_value as f32
-                            / unsafe { param_ptr.step_count() }.unwrap_or(1) as f32;
+                        let normalized_value = normalize_clap_value(clap_plain_value, unsafe {
+                            param_ptr.step_count()
+                        });
 
                         let Some(changed) = (unsafe {
                             param_ptr.set_normalized_value_prepared(normalized_value, sample_rate)
@@ -1119,8 +1119,10 @@ impl<P: ClapPlugin> Wrapper<P> {
                             return true;
                         }
 
-                        let normalized_delta = clap_plain_delta as f32
-                            / unsafe { param_ptr.step_count() }.unwrap_or(1) as f32;
+                        let normalized_delta =
+                            normalize_clap_modulation(clap_plain_delta, unsafe {
+                                param_ptr.step_count()
+                            });
 
                         let Some(changed) = (unsafe {
                             param_ptr.modulate_value_prepared(normalized_delta, sample_rate)
@@ -1762,7 +1764,7 @@ impl<P: ClapPlugin> Wrapper<P> {
                     // integer or enum parameters
                     let param_ptr = self.param_by_hash[&event.param_id];
                     let normalized_value =
-                        event.value as f32 / param_ptr.step_count().unwrap_or(1) as f32;
+                        normalize_clap_value(event.value, param_ptr.step_count());
 
                     input_events.push_back(NoteEvent::MonoAutomation {
                         timing,
@@ -1781,7 +1783,7 @@ impl<P: ClapPlugin> Wrapper<P> {
                             // integer or enum parameters
                             let param_ptr = self.param_by_hash[&event.param_id];
                             let normalized_offset =
-                                event.amount as f32 / param_ptr.step_count().unwrap_or(1) as f32;
+                                normalize_clap_modulation(event.amount, param_ptr.step_count());
 
                             // The host may also add key and channel information here, but it may
                             // also pass -1. So not having that information here at all seems like
@@ -2016,7 +2018,7 @@ impl<P: ClapPlugin> Wrapper<P> {
         unsafe {
             state::serialize_object::<P>(
                 self.params.clone(),
-                state::make_params_iter(&self.param_by_hash, &self.param_id_to_hash),
+                self.state_params.iter().map(|(id, ptr)| (id, *ptr)),
             )
         }
     }
@@ -2076,6 +2078,10 @@ impl<P: ClapPlugin> Wrapper<P> {
         // has been consumed and destroyed, so serialization can end here.
         drop(_exchange);
 
+        if self.is_active.load(Ordering::Acquire) && self.params.stages_active_state() {
+            return;
+        }
+
         // After the state has been updated, notify the host about the new parameter values
         let task_posted = self.schedule_gui(Task::RescanParamValues);
         nih_debug_assert!(task_posted, "The task queue is full, dropping task...");
@@ -2133,6 +2139,17 @@ impl<P: ClapPlugin> Wrapper<P> {
         if is_audio_thread && !P::state_restore_allows_audio_thread(state) {
             return false;
         }
+        if !is_audio_thread
+            && self.is_active.load(Ordering::Acquire)
+            && self.params.stages_active_state()
+        {
+            P::filter_state(state);
+            if !self.params.stage_active_state(state) {
+                return false;
+            }
+            self.request_component_restart();
+            return true;
+        }
         let audio_io_layout = self.current_audio_io_layout.load();
         let buffer_config = self.current_buffer_config.load();
 
@@ -2146,7 +2163,7 @@ impl<P: ClapPlugin> Wrapper<P> {
             state::deserialize_object::<P>(
                 state,
                 self.params.clone(),
-                state::make_params_getter(&self.param_by_hash, &self.param_id_to_hash),
+                |id| self.state_params.get(id).copied(),
                 self.current_buffer_config.load().as_ref(),
                 self.is_active.load(Ordering::Acquire),
                 is_audio_thread,
@@ -2250,7 +2267,7 @@ impl<P: ClapPlugin> Wrapper<P> {
 
         // Reject an unrepresentable automation horizon before resetting any parameter.
         let prepared: Option<Vec<_>> = wrapper
-            .param_by_hash
+            .state_params
             .values()
             .map(|param| {
                 unsafe { param.prepare_smoother(sample_rate) }.map(|steps| (*param, steps))
@@ -2282,6 +2299,13 @@ impl<P: ClapPlugin> Wrapper<P> {
             wrapper.current_buffer_config.store(Some(buffer_config));
             wrapper.is_active.store(true, Ordering::SeqCst);
             wrapper.finish_restart_reinitialization();
+
+            let refresh = wrapper.params.parameter_value_rescan_pending();
+            drop(plugin);
+            drop(init_context);
+            if refresh && !wrapper.schedule_background(Task::DispatchStateValueRefresh) {
+                let _ = wrapper.schedule_gui(Task::ParameterValuesChanged);
+            }
 
             true
         } else {
@@ -2941,7 +2965,19 @@ impl<P: ClapPlugin> Wrapper<P> {
         // We use the vector indices for the config ID
         match P::clap_audio_io_layouts().get(config_id as usize) {
             Some(audio_io_layout) => {
+                let Some(parameters_changed) = wrapper
+                    .plugin
+                    .lock()
+                    .clap_select_audio_io_layout(config_id as usize)
+                else {
+                    return false;
+                };
                 wrapper.current_audio_io_layout.store(*audio_io_layout);
+                if parameters_changed {
+                    if let Some(host_params) = &*wrapper.host_params.borrow() {
+                        unsafe_clap_call! { host_params=>rescan(&*wrapper.host_callback, CLAP_PARAM_RESCAN_VALUES) };
+                    }
+                }
 
                 true
             }
@@ -3433,11 +3469,9 @@ impl<P: ClapPlugin> Wrapper<P> {
         check_null_ptr!(false, plugin, (*plugin).plugin_data, param_info);
         let wrapper = &*((*plugin).plugin_data as *const Self);
 
-        if param_index > Self::ext_params_count(plugin) {
+        let Some(param_hash) = wrapper.param_hashes.get(param_index as usize) else {
             return false;
-        }
-
-        let param_hash = &wrapper.param_hashes[param_index as usize];
+        };
         let param_group = &wrapper.param_group_by_hash[param_hash];
         let param_ptr = &wrapper.param_by_hash[param_hash];
         let default_value = param_ptr.default_normalized_value();
@@ -3481,7 +3515,7 @@ impl<P: ClapPlugin> Wrapper<P> {
         // range option
         // TODO: This should probably be encapsulated in some way so we don't forget about this in one place
         param_info.max_value = step_count.unwrap_or(1) as f64;
-        param_info.default_value = default_value as f64 * step_count.unwrap_or(1) as f64;
+        param_info.default_value = clap_plain_value(default_value, step_count);
 
         true
     }
@@ -3496,8 +3530,10 @@ impl<P: ClapPlugin> Wrapper<P> {
 
         match wrapper.param_by_hash.get(&param_id) {
             Some(param_ptr) => {
-                *value = param_ptr.modulated_normalized_value() as f64
-                    * param_ptr.step_count().unwrap_or(1) as f64;
+                *value = clap_plain_value(
+                    param_ptr.modulated_normalized_value(),
+                    param_ptr.step_count(),
+                );
 
                 true
             }
@@ -3523,7 +3559,7 @@ impl<P: ClapPlugin> Wrapper<P> {
                     dest,
                     // CLAP does not have a separate unit, so we'll include the unit here
                     &param_ptr.normalized_value_to_string(
-                        value as f32 / param_ptr.step_count().unwrap_or(1) as f32,
+                        normalize_clap_value(value, param_ptr.step_count()),
                         true,
                     ),
                 );
@@ -3551,10 +3587,10 @@ impl<P: ClapPlugin> Wrapper<P> {
         match wrapper.param_by_hash.get(&param_id) {
             Some(param_ptr) => {
                 let normalized_value = match param_ptr.string_to_normalized_value(display) {
-                    Some(v) => normalized_value_matching_text(param_ptr, v, display) as f64,
+                    Some(v) => normalized_value_matching_text(param_ptr, v, display),
                     None => return false,
                 };
-                *value = normalized_value * param_ptr.step_count().unwrap_or(1) as f64;
+                *value = clap_plain_value(normalized_value, param_ptr.step_count());
 
                 true
             }
@@ -3626,6 +3662,12 @@ impl<P: ClapPlugin> Wrapper<P> {
                 ProcessMode::Realtime
             }
         };
+        if P::CLAP_RENDER_MODE_REQUIRES_REACTIVATION
+            && wrapper.is_active.load(Ordering::Acquire)
+            && wrapper.current_process_mode.load() != mode
+        {
+            return false;
+        }
         wrapper.current_process_mode.store(mode);
 
         true
@@ -3640,7 +3682,7 @@ impl<P: ClapPlugin> Wrapper<P> {
 
         let serialized = state::serialize_json::<P>(
             wrapper.params.clone(),
-            state::make_params_iter(&wrapper.param_by_hash, &wrapper.param_id_to_hash),
+            wrapper.state_params.iter().map(|(id, ptr)| (id, *ptr)),
         );
         match serialized {
             Ok(serialized) => {
@@ -3687,11 +3729,15 @@ impl<P: ClapPlugin> Wrapper<P> {
 
         match state::deserialize_json(&read_buffer) {
             Some(mut state) => {
+                let staged_active = wrapper.is_active.load(Ordering::Acquire)
+                    && wrapper.params.stages_active_state();
                 let success = wrapper.set_state_inner(&mut state, false);
                 if success {
                     nih_trace!("Loaded state ({} bytes)", read_buffer.len());
-                    let task_posted = wrapper.schedule_gui(Task::RescanParamValues);
-                    nih_debug_assert!(task_posted, "The task queue is full, dropping task...");
+                    if !staged_active {
+                        let task_posted = wrapper.schedule_gui(Task::RescanParamValues);
+                        nih_debug_assert!(task_posted, "The task queue is full, dropping task...");
+                    }
                 }
 
                 success

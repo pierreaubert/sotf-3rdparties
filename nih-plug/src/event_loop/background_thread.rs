@@ -39,7 +39,7 @@ enum Message<T, E> {
     /// A new task for the event loop to execute along with the executor that should execute the
     /// task. A reference to the executor is sent alongside because multiple plugin instances may
     /// share the same background thread.
-    Task((T, Weak<E>)),
+    Task((T, Weak<E>, bool)),
     /// Shut down the worker thread. Send when the last reference to the thread is dropped.
     Shutdown,
 }
@@ -59,12 +59,21 @@ where
     }
 
     pub fn schedule(&self, task: T) -> bool {
+        self.schedule_with_thread_kind(task, false)
+    }
+
+    #[cfg(all(target_family = "unix", not(target_os = "macos")))]
+    pub fn schedule_gui(&self, task: T) -> bool {
+        self.schedule_with_thread_kind(task, true)
+    }
+
+    fn schedule_with_thread_kind(&self, task: T, is_gui_thread: bool) -> bool {
         // NOTE: This may check the current thread ID, which involves an allocation whenever this
         //       first happens on a new thread because of the way thread local storage works
         permit_alloc(|| {
             self.worker_thread
                 .tasks_sender
-                .try_send(Message::Task((task, self.executor.clone())))
+                .try_send(Message::Task((task, self.executor.clone(), is_gui_thread)))
                 .is_ok()
         })
     }
@@ -93,16 +102,19 @@ impl<T: Send + 'static, E: MainThreadExecutor<T> + 'static> WorkerThread<T, E> {
 
 impl<T, E> Drop for WorkerThread<T, E> {
     fn drop(&mut self) {
-        // The thread is shut down and joined when the handle is dropped
-        self.tasks_sender
-            .send(Message::Shutdown)
-            .expect("Failed while sending worker thread shutdown request");
-        self.join_handle
-            .take()
-            // Only possible if the WorkerThread got dropped twice, somehow?
-            .expect("Missing Worker thread JoinHandle")
-            .join()
-            .expect("Worker thread panicked");
+        let Some(handle) = self.join_handle.take() else {
+            return;
+        };
+        if handle.thread().id() == thread::current().id() {
+            // The last executor can be released by its own task. Dropping the
+            // sender lets this worker drain queued tasks and exit without joining itself.
+            drop(handle);
+            return;
+        }
+        let _ = self.tasks_sender.send(Message::Shutdown);
+        if handle.join().is_err() {
+            nih_error!("Background worker thread panicked");
+        }
     }
 }
 
@@ -144,14 +156,10 @@ where
 {
     loop {
         match tasks_receiver.recv() {
-            Ok(Message::Task((task, executor))) => match executor.upgrade() {
-                Some(e) => e.execute(task, true),
+            Ok(Message::Task((task, executor, is_gui_thread))) => match executor.upgrade() {
+                Some(executor) => executor.execute(task, is_gui_thread),
                 None => {
-                    nih_trace!(
-                        "Received a new task but the executor is no longer alive, shutting down \
-                         worker"
-                    );
-                    return;
+                    nih_trace!("Discarding a task whose executor is no longer alive");
                 }
             },
             Ok(Message::Shutdown) => return,
@@ -163,5 +171,95 @@ where
                 return;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    struct TestExecutor(channel::Sender<bool>);
+
+    impl MainThreadExecutor<()> for TestExecutor {
+        fn execute(&self, _: (), is_gui_thread: bool) {
+            self.0.send(is_gui_thread).unwrap();
+        }
+    }
+
+    #[test]
+    fn expired_executor_does_not_stop_shared_worker_or_run_tasks_as_gui() {
+        let (sender, receiver) = channel::bounded(1);
+        let worker = WorkerThread::<(), TestExecutor>::spawn();
+        let expired = Arc::new(TestExecutor(sender.clone()));
+        let weak = Arc::downgrade(&expired);
+        drop(expired);
+        let live = Arc::new(TestExecutor(sender));
+        assert!(worker
+            .tasks_sender
+            .send(Message::Task(((), weak, false)))
+            .is_ok());
+        assert!(worker
+            .tasks_sender
+            .send(Message::Task(((), Arc::downgrade(&live), false)))
+            .is_ok());
+        assert_eq!(receiver.recv_timeout(Duration::from_secs(2)), Ok(false));
+        assert!(worker
+            .tasks_sender
+            .send(Message::Task(((), Arc::downgrade(&live), true)))
+            .is_ok());
+        assert_eq!(receiver.recv_timeout(Duration::from_secs(2)), Ok(true));
+    }
+
+    struct SelfOwnedExecutor {
+        worker: Option<Arc<WorkerThread<(), SelfOwnedExecutor>>>,
+        started: Option<channel::Sender<()>>,
+        release: Option<channel::Receiver<()>>,
+        completed: channel::Sender<()>,
+    }
+
+    impl MainThreadExecutor<()> for SelfOwnedExecutor {
+        fn execute(&self, _: (), _: bool) {
+            if let Some(started) = &self.started {
+                started.send(()).unwrap();
+                self.release.as_ref().unwrap().recv().unwrap();
+            } else {
+                self.completed.send(()).unwrap();
+            }
+            let _ = &self.worker;
+        }
+    }
+
+    #[test]
+    fn last_executor_may_be_dropped_by_its_own_task() {
+        let (started_tx, started_rx) = channel::bounded(1);
+        let (release_tx, release_rx) = channel::bounded(1);
+        let (done_tx, done_rx) = channel::bounded(1);
+        let worker = Arc::new(WorkerThread::<(), SelfOwnedExecutor>::spawn());
+        let first = Arc::new(SelfOwnedExecutor {
+            worker: Some(Arc::clone(&worker)),
+            started: Some(started_tx),
+            release: Some(release_rx),
+            completed: done_tx.clone(),
+        });
+        let second = Arc::new(SelfOwnedExecutor {
+            worker: None,
+            started: None,
+            release: None,
+            completed: done_tx,
+        });
+        assert!(worker
+            .tasks_sender
+            .send(Message::Task(((), Arc::downgrade(&first), false)))
+            .is_ok());
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(worker
+            .tasks_sender
+            .send(Message::Task(((), Arc::downgrade(&second), false)))
+            .is_ok());
+        drop(first);
+        drop(worker);
+        release_tx.send(()).unwrap();
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
     }
 }

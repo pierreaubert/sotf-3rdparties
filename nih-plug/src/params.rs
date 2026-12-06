@@ -325,6 +325,11 @@ pub unsafe trait Params: 'static + Send + Sync {
     /// The default implementation does nothing.
     fn finish_parameter_value_rescan(&self, _generation: u64, _succeeded: bool) {}
 
+    /// Whether a committed change still needs a host parameter-value refresh.
+    fn parameter_value_rescan_pending(&self) -> bool {
+        false
+    }
+
     /// Validate a complete state before any parameter values are changed.
     ///
     /// Plugins with control-thread resources can use this hook to reject an
@@ -342,6 +347,18 @@ pub unsafe trait Params: 'static + Send + Sync {
         _sample_rate: Option<f64>,
     ) -> bool {
         true
+    }
+
+    /// Opt into staging state loads received on a control thread while active.
+    /// The wrapper must request a host restart without reinitializing live DSP.
+    fn stages_active_state(&self) -> bool {
+        false
+    }
+
+    /// Validate and retain an active snapshot without changing live parameters.
+    /// This runs only on a control thread after plugin-specific state migration.
+    fn stage_active_state(&self, _state: &crate::wrapper::state::PluginState) -> bool {
+        false
     }
 
     /// Return whether parameter values from the just-validated state should
@@ -392,6 +409,10 @@ unsafe impl<P: Params> Params for Arc<P> {
             .finish_parameter_value_rescan(generation, succeeded);
     }
 
+    fn parameter_value_rescan_pending(&self) -> bool {
+        self.as_ref().parameter_value_rescan_pending()
+    }
+
     fn validate_state(
         &self,
         state: &crate::wrapper::state::PluginState,
@@ -401,6 +422,14 @@ unsafe impl<P: Params> Params for Arc<P> {
     ) -> bool {
         self.as_ref()
             .validate_state(state, is_active, is_audio_thread, sample_rate)
+    }
+
+    fn stages_active_state(&self) -> bool {
+        self.as_ref().stages_active_state()
+    }
+
+    fn stage_active_state(&self, state: &crate::wrapper::state::PluginState) -> bool {
+        self.as_ref().stage_active_state(state)
     }
 
     fn defer_state_parameter_values(&self) -> bool {

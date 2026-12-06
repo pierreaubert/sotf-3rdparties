@@ -6,6 +6,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
+use super::util::clap_plain_value;
 use super::wrapper::{OutputParamEvent, Task, Wrapper};
 use crate::event_loop::EventLoop;
 use crate::prelude::{
@@ -174,7 +175,7 @@ impl<P: ClapPlugin> GuiContext for WrapperGuiContext<P> {
                 // (when the plugin isn't processing audio). The parameter's actual value will only
                 // be changed when the output event is written to prevent changing parameter values
                 // in the middle of processing audio.
-                let clap_plain_value = normalized as f64 * param.step_count().unwrap_or(1) as f64;
+                let clap_plain_value = clap_plain_value(normalized, param.step_count());
                 let success = self
                     .wrapper
                     .queue_parameter_event(OutputParamEvent::SetValue {

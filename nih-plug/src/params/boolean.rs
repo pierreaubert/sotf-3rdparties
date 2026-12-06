@@ -34,6 +34,7 @@ pub struct BoolParam {
     /// multiple times in rapid succession, and it can be run from both the GUI and the audio
     /// thread.
     value_changed: Option<Arc<dyn Fn(bool) + Send + Sync>>,
+    before_set: Option<Arc<dyn Fn(bool) + Send + Sync>>,
     /// Opt-in notification of every base/effective update, including echoed values.
     coupled_value_updated: Option<Arc<dyn Fn(bool, bool) + Send + Sync>>,
 
@@ -173,6 +174,43 @@ impl Param for BoolParam {
 
 impl ParamMut for BoolParam {
     fn set_plain_value(&self, plain: Self::Plain) -> bool {
+        self.set_plain_value_inner(plain, true)
+    }
+
+    fn set_normalized_value(&self, normalized: f32) -> bool {
+        // NOTE: The double conversion here is to make sure the state is reproducible. State is
+        //       saved and restored using plain values, and the new normalized value will be
+        //       different from `normalized`. This is not necessary for the modulation as these
+        //       values are never shown to the host.
+        self.set_plain_value(self.preview_plain(normalized))
+    }
+
+    fn modulate_value(&self, modulation_offset: f32) -> bool {
+        self.modulation_offset
+            .store(modulation_offset, Ordering::Relaxed);
+
+        // TODO: This renormalizes this value, which is not necessary
+        self.set_plain_value(self.unmodulated_plain_value())
+    }
+
+    fn update_smoother(&self, _sample_rate: f64, _init: bool) {
+        // Can't really smooth a binary parameter now can you
+    }
+
+    fn prepare_smoother(&self, sample_rate: f64) -> Option<i32> {
+        (sample_rate.is_finite() && sample_rate > 0.0).then_some(1)
+    }
+
+    fn update_smoother_prepared(&self, _steps: i32, _reset: bool) {}
+}
+
+impl BoolParam {
+    fn set_plain_value_inner(&self, plain: bool, notify: bool) -> bool {
+        if notify {
+            if let Some(callback) = &self.before_set {
+                callback(plain);
+            }
+        }
         let unmodulated_value = plain;
         let unmodulated_normalized_value = self.preview_normalized(plain);
 
@@ -233,34 +271,22 @@ impl ParamMut for BoolParam {
         }
     }
 
-    fn set_normalized_value(&self, normalized: f32) -> bool {
-        // NOTE: The double conversion here is to make sure the state is reproducible. State is
-        //       saved and restored using plain values, and the new normalized value will be
-        //       different from `normalized`. This is not necessary for the modulation as these
-        //       values are never shown to the host.
-        self.set_plain_value(self.preview_plain(normalized))
+    /// Observe an incoming parameter write before it changes the native value.
+    /// The callback must not allocate or block.
+    #[doc(hidden)]
+    pub fn with_before_set(mut self, callback: Arc<dyn Fn(bool) + Send + Sync>) -> Self {
+        self.before_set = Some(callback);
+        self
     }
 
-    fn modulate_value(&self, modulation_offset: f32) -> bool {
-        self.modulation_offset
-            .store(modulation_offset, Ordering::Relaxed);
-
-        // TODO: This renormalizes this value, which is not necessary
-        self.set_plain_value(self.unmodulated_plain_value())
+    /// Commit prepared state without reporting it as a subsequent host edit.
+    #[doc(hidden)]
+    pub fn set_prepared_value_untracked(&self, value: bool, sample_rate: f64) -> bool {
+        let changed = self.set_plain_value_inner(value, false);
+        <Self as ParamMut>::update_smoother(self, sample_rate, true);
+        changed
     }
 
-    fn update_smoother(&self, _sample_rate: f64, _init: bool) {
-        // Can't really smooth a binary parameter now can you
-    }
-
-    fn prepare_smoother(&self, sample_rate: f64) -> Option<i32> {
-        (sample_rate.is_finite() && sample_rate > 0.0).then_some(1)
-    }
-
-    fn update_smoother_prepared(&self, _steps: i32, _reset: bool) {}
-}
-
-impl BoolParam {
     /// Build a new [`BoolParam`]. Use the other associated functions to modify the behavior of the
     /// parameter.
     pub fn new(name: impl Into<String>, default: bool) -> Self {
@@ -274,6 +300,7 @@ impl BoolParam {
 
             flags: ParamFlags::default(),
             value_changed: None,
+            before_set: None,
             coupled_value_updated: None,
 
             name: name.into(),
