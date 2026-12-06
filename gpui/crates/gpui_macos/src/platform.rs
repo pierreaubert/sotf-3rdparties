@@ -84,13 +84,18 @@ extern "C" fn send_event(this: &Object, _: Sel, event: id) {
         if event_type == 14 {
             // NSEventTypeSystemDefined
             let window: id = msg_send![this, keyWindow];
-            let responder: id = msg_send![window, firstResponder];
-            let accepts: BOOL =
-                msg_send![responder, respondsToSelector: sel!(gpuiHandleVolumeKey:)];
-            if accepts == YES {
-                let handled: BOOL = msg_send![responder, gpuiHandleVolumeKey: event];
-                if handled == YES {
-                    return;
+            let responder = window.as_ref().and_then(|window| {
+                let responder: id = msg_send![window, firstResponder];
+                responder.as_ref()
+            });
+            if let Some(responder) = responder {
+                let accepts: BOOL =
+                    msg_send![responder, respondsToSelector: sel!(gpuiHandleVolumeKey:)];
+                if accepts == YES {
+                    let handled: BOOL = msg_send![responder, gpuiHandleVolumeKey: event];
+                    if handled == YES {
+                        return;
+                    }
                 }
             }
         }

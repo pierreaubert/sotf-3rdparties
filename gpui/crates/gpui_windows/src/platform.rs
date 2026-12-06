@@ -309,6 +309,7 @@ impl WindowsPlatform {
     pub fn new_foreign() -> Result<Self> {
         let mut this = Self::new(false)?;
         this.foreign = true;
+        this.attach_gpu()?;
         Ok(this)
     }
 
@@ -435,14 +436,16 @@ impl WindowsPlatform {
             .unwrap_or_else(|error| panic!("failed to initialize DirectX: {error:#}"));
     }
 
-    /// Creates the DirectX devices that windows draw with, and starts vsync.
+    /// Creates the DirectX devices and starts vsync for standalone windows.
     fn attach_gpu(&self) -> Result<()> {
         let devices = DirectXDevices::new().context("Creating DirectX devices")?;
         if let Some(text_system) = &self.direct_write_text_system {
             text_system.handle_gpu_lost(&devices)?;
         }
         *self.inner.state.directx_devices.borrow_mut() = Some(devices);
-        self.begin_vsync_thread();
+        if !self.foreign {
+            self.begin_vsync_thread();
+        }
         Ok(())
     }
 
@@ -795,6 +798,9 @@ impl Platform for WindowsPlatform {
         handle: AnyWindowHandle,
         options: WindowParams,
     ) -> Result<Box<dyn PlatformWindow>> {
+        if !self.is_windowed() {
+            return Err(anyhow!("cannot open windows while headless"));
+        }
         if let Some(info) = take_pending_foreign() {
             let window =
                 WindowsWindow::new_foreign(handle, options, self.generate_creation_info(), info)?;
@@ -807,9 +813,6 @@ impl Platform for WindowsPlatform {
             stash_opened_foreign(window.0.clone());
 
             return Ok(Box::new(window));
-        }
-        if !self.is_windowed() {
-            return Err(anyhow!("cannot open windows while headless"));
         }
         let window = WindowsWindow::new(handle, options, self.generate_creation_info())?;
         let handle = window.get_raw_handle();
