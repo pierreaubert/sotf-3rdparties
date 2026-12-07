@@ -29,7 +29,6 @@ and existing `VENDORING.md` / `SOTF_FORK_PROVENANCE.json` records, which are pre
 | [headers](forks/headers.md) | Keep the HTTP header dependency on the SHA-1 0.11 crypto family used by the maintained streaming sources. |
 | [librespot](forks/librespot.md) | Maintain Spotify integration against the selected crypto and XML dependency families. |
 | [metaheuristics-nature-rs](forks/metaheuristics-nature-rs.md) | Keep seeded optimization generators compatible with Rand 0.10 and Rand Distr 0.6. |
-| [nalgebra](forks/nalgebra.md) | Use the supported glam 0.33 conversion without retaining older conversion dependencies. |
 | [nih-plug](forks/nih-plug.md) | Preserve native plugin automation, transport, state return, tail bounds and auxiliary bus contracts. |
 | [nnnoiseless](forks/nnnoiseless.md) | Retain the RNNoise denoising implementation used by SOTF with fixed-size chunk and current dependency compatibility. |
 | [objc](forks/objc.md) | Keep the Apple Objective-C runtime bindings compatible with modern Rust and nil message dispatch. |

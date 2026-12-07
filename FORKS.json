@@ -389,35 +389,6 @@
       "maintenance_document": "forks/metaheuristics-nature-rs.md"
     },
     {
-      "directory": "nalgebra",
-      "upstream_url": "https://github.com/pierreaubert/nalgebra.git",
-      "upstream_revision": "a42573dbc9649af62fb07b469c98c852e62720fd",
-      "source_kind": "pinned-git-snapshot",
-      "snapshot_archive_sha256": "abad57157995caf98e6365d5f0c6b8890f49d7575576d82c80a3db59f0512ecf",
-      "pinned_commit_subject": "Keep only supported glam 0.33 conversion",
-      "license": "Apache-2.0",
-      "license_files": [
-        "LICENSE",
-        "nalgebra-glm/LICENSE",
-        "nalgebra-lapack/LICENSE",
-        "nalgebra-macros/LICENSE",
-        "nalgebra-sparse/LICENSE"
-      ],
-      "license_status": "preserved",
-      "upstream_base": "0.35.0",
-      "upstream_revision_status": "recorded",
-      "reason": "Use the supported glam 0.34 conversion without retaining older conversion dependencies.",
-      "retained_changes": "Pinned fork removes unsupported older glam conversion manifest/source entries. Release update advances the sole conversion dependency to glam 0.34.1 and renames convert-glam033 to convert-glam034 while reusing common conversion implementations.",
-      "detail_document": "nalgebra/Cargo.toml",
-      "owner": "SOTF dependency maintainers",
-      "last_inventory_review": "2026-10-07",
-      "review_cadence_days": 90,
-      "verification_command": "cargo check --manifest-path sotf-daw/Cargo.toml -p sotf-plugins",
-      "verification_status": "required on update; migration acceptance recorded separately",
-      "removal_condition": "Replace this source only when a selected upstream release covers the retained behavior and the listed consumer regression checks pass.",
-      "maintenance_document": "forks/nalgebra.md"
-    },
-    {
       "directory": "nih-plug",
       "imported_from": "sotf-daw/crates/3rdparties/nih-plug",
       "source_repository": "sotf-daw",
