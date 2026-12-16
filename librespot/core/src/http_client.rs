@@ -165,6 +165,16 @@ impl HttpClient {
             Some(proxy_url) => Proxy::new(Intercept::All, proxy_url.to_string().parse()?),
             None => Proxy::new(Intercept::None, Uri::from_static("0.0.0.0")),
         };
+        #[cfg(all(feature = "__rustls", not(feature = "native-tls")))]
+        let proxy_connector = {
+            if proxy_url.is_some_and(|url| url.scheme() == "https") {
+                return Err(Error::unimplemented(
+                    "HTTPS proxy tunnels are unsupported on the rustls backend (hyper-proxy2 requires legacy rustls 0.22)",
+                ));
+            }
+            ProxyConnector::from_proxy_unsecured(https_connector, proxy)
+        };
+        #[cfg(all(feature = "native-tls", not(feature = "__rustls")))]
         let proxy_connector = ProxyConnector::from_proxy(https_connector, proxy)?;
 
         let client = Client::builder(TokioExecutor::new())
