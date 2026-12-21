@@ -12,11 +12,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build_date(true) // outputs 'VERGEN_BUILD_DATE'
         .build();
 
-    Emitter::default()
-        .add_instructions(&build)?
-        .add_instructions(&gitcl)?
-        .emit()
-        .expect("Unable to generate the cargo keys!");
+    let in_git = std::process::Command::new("git")
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+
+    let mut emitter = Emitter::default();
+    emitter.add_instructions(&build)?;
+    if in_git {
+        emitter.add_instructions(&gitcl)?;
+    } else {
+        let sha = std::env::var("VERGEN_GIT_SHA").unwrap_or_else(|_| "unknown".to_string());
+        let date =
+            std::env::var("VERGEN_GIT_COMMIT_DATE").unwrap_or_else(|_| "unknown".to_string());
+        println!("cargo:rustc-env=VERGEN_GIT_SHA={sha}");
+        println!("cargo:rustc-env=VERGEN_GIT_COMMIT_DATE={date}");
+    }
+    emitter.emit().expect("Unable to generate the cargo keys!");
     let build_id = match std::env::var("SOURCE_DATE_EPOCH") {
         Ok(val) => val,
         Err(_) => rand::rng()
