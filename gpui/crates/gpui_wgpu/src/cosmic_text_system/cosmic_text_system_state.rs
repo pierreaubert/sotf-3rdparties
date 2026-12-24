@@ -114,6 +114,9 @@ impl CosmicTextSystemState {
 
     #[profiling::function]
     pub(super) fn add_fonts(&mut self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
+        if fonts.is_empty() {
+            return Ok(());
+        }
         let db = self.font_system.db_mut();
         for bytes in fonts {
             match bytes {
@@ -125,6 +128,7 @@ impl CosmicTextSystemState {
                 }
             }
         }
+        self.font_ids_by_family_cache.clear();
         Ok(())
     }
 
@@ -135,10 +139,15 @@ impl CosmicTextSystemState {
         &mut self,
         paths: impl IntoIterator<Item = &'a Path>,
     ) -> Result<()> {
+        let mut added = false;
         let db = self.font_system.db_mut();
         for path in paths {
             db.load_font_file(path)
                 .with_context(|| format!("failed to load font file {}", path.display()))?;
+            added = true;
+        }
+        if added {
+            self.font_ids_by_family_cache.clear();
         }
         Ok(())
     }

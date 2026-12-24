@@ -273,6 +273,44 @@ mod tests {
                 && f32::from(glyph.position.y).is_finite()
         }));
     }
+
+    #[test]
+    fn add_fonts_invalidates_cached_family_weights() {
+        let text_system = CosmicTextSystem::new_without_system_fonts("IBM Plex Sans");
+        text_system
+            .add_fonts(vec![Cow::Borrowed(IBM_PLEX_REGULAR)])
+            .unwrap();
+
+        let regular = text_system.font_id(&font("IBM Plex Sans")).unwrap();
+        let bold_before = text_system.font_id(&font("IBM Plex Sans").bold()).unwrap();
+        assert_eq!(
+            regular, bold_before,
+            "before adding SemiBold, bold lookup resolves to Regular and populates the family cache"
+        );
+        assert!(
+            text_system.font_id(&font("Lilex")).is_err(),
+            "missing family populates an empty cache entry before deferred load"
+        );
+
+        text_system
+            .add_fonts(vec![
+                Cow::Borrowed(IBM_PLEX_SEMIBOLD),
+                Cow::Borrowed(LILEX_REGULAR),
+            ])
+            .unwrap();
+
+        let bold_after = text_system.font_id(&font("IBM Plex Sans").bold()).unwrap();
+        assert_ne!(
+            regular, bold_after,
+            "after adding SemiBold, bold lookup must resolve the newly added weight"
+        );
+        assert_eq!(
+            text_system.font_weight_and_style(bold_after).unwrap().0,
+            FontWeight::SEMIBOLD
+        );
+        let lilex_after = text_system.font_id(&font("Lilex")).unwrap();
+        assert_ne!(regular, lilex_after);
+    }
 }
 
 #[cfg(all(test, feature = "headless-qa"))]
