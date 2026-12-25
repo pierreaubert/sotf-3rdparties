@@ -121,3 +121,30 @@ non-`headless-qa` builds (the interactive render loop only exits via
 expression: the `headless-qa` block evaluates to `true`, the interactive
 block's loop diverges. No behavior change; both feature states check
 warning-free.
+
+## 9. `Shadow` WGSL layout + inset shadow parity with Zed v1.25.2 (2026-12-25)
+
+When `gpui` was re-vendored to Zed v1.25.2, `gpui::Shadow` gained four
+trailing fields for inset shadows (`element_bounds`, `element_corner_radii`,
+`inset`, `pad`), growing the `#[repr(C)]` struct from 72 bytes to 112 bytes.
+`gpui_apple` picked this up automatically via `cbindgen`, while `gpui_wgpu`
+(still carrying its v1.9.0 shader) kept the 72-byte WGSL `struct Shadow`.
+Because `WgpuRenderer::draw_shadows` uploads `&[Shadow]` verbatim into
+`b_shadows`, every shadow after instance 0 read 40 bytes out of phase per
+instance — interpreting geometry floats (`bounds`, `corner_radii`) as `Hsla`
+and `content_mask`, which manifested as bright cyan rectangles and cyan
+corner cutouts on multi-card shadow batches (e.g. `.shadow_sm()`).
+
+- **`src/shaders.wgsl`**: adds `element_bounds`, `element_corner_radii`,
+  `inset`, and `pad` to `struct Shadow` (112 bytes, matching Rust); updates
+  `vs_shadow` and `fs_shadow` to match `gpui_apple/src/shaders.metal`
+  (handling `blur_radius == 0.0` via `quad_sdf` and `inset != 0u` via element
+  bounds clipping and complement alpha).
+- **`src/wgpu_renderer.rs`**: adds `shadow_instance_layout_matches_wgsl_struct`
+  (asserting Rust `Shadow` size/offsets and WGSL field order) and
+  `wgsl_shadow_pipeline_compiles_with_headless_device` (validating WGSL
+  compilation through `wgpu`).
+- **`tests/shadow_batch.rs`**: adds an adapter-backed `headless-qa` test
+  (`multiple_shadows_batch_renders_without_stride_corruption`) that renders
+  batched drop shadows and an inset shadow and asserts achromatic output and
+  expected shadow coverage.

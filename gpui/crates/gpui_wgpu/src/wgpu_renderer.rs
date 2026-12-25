@@ -2492,4 +2492,73 @@ mod custom_draw_tests {
         assert_eq!(clipped.origin, Point::new(gpui::px(40.0), gpui::px(20.0)));
         assert_eq!(clipped.size, Size::new(gpui::px(30.0), gpui::px(80.0)));
     }
+
+    #[test]
+    fn shadow_instance_layout_matches_wgsl_struct() {
+        // `draw_shadows` uploads `&[Shadow]` verbatim into `b_shadows: array<Shadow>`.
+        // Keep Rust and WGSL strides identical so multi-shadow batches never drift.
+        assert_eq!(std::mem::size_of::<Shadow>(), 112);
+        assert_eq!(std::mem::offset_of!(Shadow, order), 0);
+        assert_eq!(std::mem::offset_of!(Shadow, blur_radius), 4);
+        assert_eq!(std::mem::offset_of!(Shadow, bounds), 8);
+        assert_eq!(std::mem::offset_of!(Shadow, corner_radii), 24);
+        assert_eq!(std::mem::offset_of!(Shadow, content_mask), 40);
+        assert_eq!(std::mem::offset_of!(Shadow, color), 56);
+        assert_eq!(std::mem::offset_of!(Shadow, element_bounds), 72);
+        assert_eq!(std::mem::offset_of!(Shadow, element_corner_radii), 88);
+        assert_eq!(std::mem::offset_of!(Shadow, inset), 104);
+        assert_eq!(std::mem::offset_of!(Shadow, pad), 108);
+
+        let wgsl = include_str!("shaders.wgsl");
+        let start = wgsl
+            .find("struct Shadow {")
+            .expect("shaders.wgsl must define struct Shadow");
+        let body = &wgsl[start..];
+        let end = body.find('}').expect("struct Shadow must be closed");
+        let fields: Vec<&str> = body[..end]
+            .lines()
+            .skip(1)
+            .filter_map(|line| {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with("//") {
+                    None
+                } else {
+                    trimmed.split(':').next().map(str::trim)
+                }
+            })
+            .collect();
+        assert_eq!(
+            fields,
+            [
+                "order",
+                "blur_radius",
+                "bounds",
+                "corner_radii",
+                "content_mask",
+                "color",
+                "element_bounds",
+                "element_corner_radii",
+                "inset",
+                "pad",
+            ]
+        );
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn wgsl_shadow_pipeline_compiles_with_headless_device() {
+        let Ok(context) = WgpuContext::headless() else {
+            eprintln!("skipping wgsl_shadow_pipeline_compiles_with_headless_device: no headless WGPU adapter available");
+            return;
+        };
+        let layouts = WgpuRenderer::create_bind_group_layouts(&context.device);
+        let _pipelines = WgpuRenderer::create_pipelines(
+            &context.device,
+            &layouts,
+            context.color_texture_format(),
+            wgpu::CompositeAlphaMode::Opaque,
+            1,
+            context.supports_dual_source_blending(),
+        );
+    }
 }
