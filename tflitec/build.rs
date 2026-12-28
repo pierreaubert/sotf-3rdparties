@@ -193,10 +193,15 @@ fn check_and_set_envs() {
         // Bazel 5's Apple wrapper and linker detection predate current Xcode.
         // Use its C++ toolchain with explicit Apple SDK and linker defaults.
         let sdk = std::process::Command::new("xcrun")
-            .args(["--sdk", "macosx", "--show-sdk-path"])
+            .args(["--no-cache", "--sdk", "macosx", "--show-sdk-path"])
             .output()
             .expect("Cannot query macOS SDK with xcrun");
-        assert!(sdk.status.success(), "xcrun could not locate the macOS SDK");
+        if !sdk.status.success() {
+            let _ = std::process::Command::new("xcrun")
+                .arg("--kill-cache")
+                .status();
+            panic!("xcrun could not locate the macOS SDK");
+        }
         let sdk = String::from_utf8(sdk.stdout).expect("Non-UTF-8 macOS SDK path");
         let mut sdk = PathBuf::from(sdk.trim());
         // Clang's dependency file can retain Xcode's unversioned SDK alias.

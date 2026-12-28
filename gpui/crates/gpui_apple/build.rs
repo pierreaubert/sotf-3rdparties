@@ -159,8 +159,13 @@ mod apple_build {
         std::fs::copy(shader_path, &staged_shader_path).unwrap();
 
         println!("cargo:rerun-if-env-changed=CLANG_MODULE_CACHE_PATH");
+        // Bypass xcrun's shared `$TMPDIR/xcrun_db` lookup cache so failed
+        // lookups (for example from a sandbox that cannot stat Cryptex-mounted
+        // `Metal.xctoolchain`) never poison subsequent host builds, and so
+        // stale negative cache entries never break shader compilation.
         let mut metal = Command::new("xcrun");
         metal.args([
+            "--no-cache",
             "-sdk",
             sdk,
             "metal",
@@ -183,6 +188,11 @@ mod apple_build {
             .unwrap();
 
         if !output.status.success() {
+            // A failed lookup (for example from a sandbox that cannot stat
+            // Cryptex-mounted `Metal.xctoolchain`) still refreshes the shared
+            // `xcrun_db` with the broken stub path. Kill the cache before
+            // failing so subsequent host builds are never poisoned.
+            let _ = Command::new("xcrun").arg("--kill-cache").status();
             println!(
                 "cargo::error=metal shader compilation failed:\n{}",
                 String::from_utf8_lossy(&output.stderr)
@@ -191,7 +201,7 @@ mod apple_build {
         }
 
         let output = Command::new("xcrun")
-            .args(["-sdk", sdk, "metallib"])
+            .args(["--no-cache", "-sdk", sdk, "metallib"])
             .arg(&air_output_path)
             .arg("-o")
             .arg(metallib_output_path)
@@ -199,6 +209,7 @@ mod apple_build {
             .unwrap();
 
         if !output.status.success() {
+            let _ = Command::new("xcrun").arg("--kill-cache").status();
             println!(
                 "cargo::error=metallib compilation failed:\n{}",
                 String::from_utf8_lossy(&output.stderr)
